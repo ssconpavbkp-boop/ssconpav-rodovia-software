@@ -1193,7 +1193,7 @@ if(typeof module!=='undefined') module.exports = Exp;
    Recebe os relatórios do app de campo, valida, corrige valores e fecha a
    medição (quantidade × preço unitário) no formato do boletim.
    ====================================================================== */
-const SYSTEM_VERSION = '20261105-003';
+const SYSTEM_VERSION = '20261230-001';
 const CANAL_SISTEMA='https://ssconpavbkp-boop.github.io/ssconpav-rodovia-software/';
 
 /* ======================================================================
@@ -1201,7 +1201,7 @@ const CANAL_SISTEMA='https://ssconpavbkp-boop.github.io/ssconpav-rodovia-softwar
    Em branco = modo demonstração (dados só neste computador); também dá
    para preencher depois em Configurações → Sincronização.
    ====================================================================== */
-const NUVEM={url:'https://viormzkwhfrelhshxjqr.supabase.co',key:'sb_publishable_Ngb8CNAMhm8_uV_AWVgIDA_3CXbJqlX',tabela:'rodovia_registros',org:'RODOVIA',empresa:'SSCONPAV Rodovias'};
+const NUVEM={url:'https://wfcblpogqfbdamhbdahy.supabase.co',key:'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndmY2JscG9ncWZiZGFtaGJkYWh5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU4NjMwNjgsImV4cCI6MjEwMTQzOTA2OH0.RaON315EjpvklUgHf5A47F0i_hD4ScT4UEvW3kODVKE',tabela:'rod_registros',org:'RODOVIA',empresa:'SSCONPAV Rodovias'};
 
 const DB_NAME='SSROD_ESCRITORIO_DB', DB_VERSION=1;
 const STORES=['relatorios','trechos','fotos','equipes','servicos','rodovias','pessoas','equipamentos','usuarios','dispositivos','config','medicoes'];
@@ -1315,15 +1315,129 @@ async function baixarBlob(blob,nome){
   setTimeout(()=>URL.revokeObjectURL(a.href),4000);
 }
 
+
+/* ---------------- Sessão na nuvem (crachá) ----------------
+   Nesta nuvem cada sistema só enxerga os próprios dados, e só depois do login.
+   rod_entrar confere usuário e senha no servidor e devolve um crachá; ele vai no
+   cabeçalho x-rod-token de cada chamada e se renova sozinho enquanto é usado. */
+const CRACHA_KEY = 'rodsis_cracha';
+let CRACHA = localStorage.getItem(CRACHA_KEY) || '', CRACHA_EM = 0;
+let LOGIN_ESPERA = null;   /* entrou sem internet: usado uma vez quando a rede volta; só na memória */
+function guardarCracha(t){ CRACHA = t || ''; CRACHA_EM = t ? Date.now() : 0;
+  if(t) localStorage.setItem(CRACHA_KEY, t); else localStorage.removeItem(CRACHA_KEY); }
+async function nuvemRpc(nome, corpo){
+  const r = await fetch((SYNC.url||'').replace(/\/+$/,'')+'/rest/v1/rpc/'+nome, {method:'POST',
+    headers:{apikey:SYNC.key, Authorization:'Bearer '+SYNC.key, 'Content-Type':'application/json', 'x-rod-token':CRACHA||''},
+    body:JSON.stringify(corpo||{})});
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.json();
+}
+/* {ok:true, usuario} ou {ok:false, motivo:'senha'|'espera'|'desativado'}. Sem rede, lança erro. */
+async function entrarNaNuvem(login, senha){
+  const r = await nuvemRpc('rod_entrar', {p_login:login, p_senha:senha});
+  if(r && r.ok && r.token) guardarCracha(r.token);
+  return r || {ok:false, motivo:'senha'};
+}
+function erroSessao(){ const e = new Error('Sua sessão na nuvem venceu. Saia e entre de novo com internet. Nada foi perdido.'); e.sessao = true; return e; }
+/* Sem crachá válido o servidor responde "vazio" em vez de erro: por isso a sessão é
+   conferida antes, para nunca mostrar "em dia" sem ter enviado nem recebido nada. */
+async function garantirCracha(){
+  if(CRACHA && Date.now()-CRACHA_EM < 600000) return;
+  if(CRACHA){
+    if(await nuvemRpc('rod_sessao') === true){ CRACHA_EM = Date.now(); return; }
+    guardarCracha('');
+  }
+  if(LOGIN_ESPERA){
+    const l = LOGIN_ESPERA, r = await entrarNaNuvem(l.login, l.senha);
+    LOGIN_ESPERA = null;
+    if(r.ok) return;
+  }
+  throw erroSessao();
+}
+async function usuarioGuardar(u){
+  const rec = {...u}; delete rec.id;
+  const local = (await dbGetAll('usuarios')).find(x=>x.uid===rec.uid);
+  if(local){ rec.id = local.id; await _rawPut('usuarios', rec); } else await _rawAdd('usuarios', rec);
+  return (await dbGetAll('usuarios')).find(x=>x.uid===rec.uid);
+}
+/* Quem não é gestor só grava o próprio usuário; o resto o servidor recusaria,
+   travando a fila inteira. */
+function filaPermitida(f){ return !USUARIO ? f : f.filter(i=> i.store!=='usuarios' || USUARIO.perfil==='g' || i.uid===USUARIO.uid); }
+/* Lê um registro por vez, sem trazer a tabela inteira para a memória. */
+function dbCursor(store, dir, fn){
+  return new Promise((res,rej)=>{
+    const q = db.transaction(store,'readonly').objectStore(store).openCursor(null, dir);
+    q.onsuccess = ()=>{ const c = q.result; if(!c){ res(); return; } if(fn(c.value) === false){ res(); return; } c.continue(); };
+    q.onerror = ()=>rej(q.error);
+  });
+}
+async function dbAchar(store, uid){ let r = null; await dbCursor(store,'prev', v=>{ if(v.uid===uid){ r = v; return false; } }); return r; }
+async function dbMapaUid(store){ const m = new Map(); await dbCursor(store,'next', v=>{ if(!m.has(v.uid)) m.set(v.uid, v.id); }); return m; }
+function dbPega(store, id){ return new Promise((res,rej)=>{ const q = db.transaction(store,'readonly').objectStore(store).get(id);
+  q.onsuccess = ()=>res(q.result||null); q.onerror = ()=>rej(q.error); }); }
+const MOTIVO_LOGIN = {senha:'Usuário ou senha incorretos.',
+  espera:'Muitas tentativas erradas. Espere 15 minutos e tente de novo.',
+  desativado:'Este usuário está desativado. Procure o gestor.'};
+
+/* ---- Mudança de nuvem (30/12/2026): projeto próprio -> projeto Empresas ----
+   Os links das fotos passam a apontar para o bucket novo, sem mexer em _ts.
+   A versão anterior ainda pode gravar na nuvem velha até ser trocada por esta. Por isso,
+   no primeiro login, o que mudou perto da cópia é comparado com a nuvem nova e só volta
+   para a fila o que for mais novo aqui. Nada mais recente de lá é sobrescrito. */
+const NUVEM_ANTIGA = 'viormzkwhfrelhshxjqr';
+const FOTOS_DE   = 'https://' + NUVEM_ANTIGA + '.supabase.co/storage/v1/object/public/rodovia-fotos/';
+const FOTOS_PARA = 'https://wfcblpogqfbdamhbdahy.supabase.co/storage/v1/object/public/rod-fotos/';
+const COPIA_FEITA_EM = Date.parse('2026-12-29T00:00:00Z');   /* cópia de 30/12, com um dia de folga */
+const MUDOU_KEY = 'rodsis_nuvem_empresas_v1', CONFERIR_KEY = 'rodsis_nuvem_conferir';
+function linksNovos(o){
+  const s = JSON.stringify(o);
+  return s && s.includes(FOTOS_DE) ? JSON.parse(s.split(FOTOS_DE).join(FOTOS_PARA)) : o;
+}
+async function migrarNuvemLocal(){
+  if(localStorage.getItem(MUDOU_KEY)) return;
+  const lista = [];
+  for(const st of STORES){
+    for(const r of await dbGetAll(st)){
+      const novo = linksNovos(r);
+      if(novo !== r) await _rawPut(st, novo);
+      if(r.uid && st!=='usuarios' && (r._ts||0) > COPIA_FEITA_EM) lista.push({store:st, uid:r.uid});
+    }
+  }
+  localStorage.setItem(CONFERIR_KEY, JSON.stringify(lista));
+  localStorage.removeItem(PULL_KEY); localStorage.removeItem(PULL_UID_KEY);   /* baixa tudo uma vez da nuvem nova */
+  localStorage.setItem(MUDOU_KEY, '1');
+}
+async function conferirMudanca(){
+  const txt = localStorage.getItem(CONFERIR_KEY); if(!txt) return;
+  const lista = JSON.parse(txt);
+  await baixar();
+  const la = new Map();
+  for(let i=0;i<lista.length;i+=40){
+    const uids = encodeURIComponent('(' + lista.slice(i,i+40).map(x=>'"'+String(x.uid).replace(/["\\]/g,'')+'"').join(',') + ')');
+    const linhas = await (await syncFetch(`${SYNC.tabela}?select=store,uid,ts:dados->_ts&org=eq.${encodeURIComponent(SYNC.org)}&uid=in.${uids}`,{method:'GET'})).json();
+    for(const l of linhas) la.set(l.store+'|'+l.uid, Number(l.ts)||0);
+  }
+  const f = lerFila(), tem = new Set(f.map(i=>i.store+'|'+i.uid));
+  for(const x of lista){
+    const k = x.store+'|'+x.uid, r = await dbAchar(x.store, x.uid); if(!r) continue;
+    if(!tem.has(k) && !(la.has(k) && la.get(k) >= (r._ts||0))) f.push({store:x.store, uid:x.uid, del:false, ts:Date.now()});
+  }
+  gravarFila(f);
+  localStorage.removeItem(CONFERIR_KEY);
+}
+
 /* ------------------------------ SINCRONIZAÇÃO --------------------------- */
 async function syncFetch(caminho,opts){
   opts=opts||{};
+  await garantirCracha();
   const r=await fetch((SYNC.url||'').replace(/\/+$/,'')+'/rest/v1/'+caminho,{...opts,
-    headers:{apikey:SYNC.key,Authorization:'Bearer '+SYNC.key,'Content-Type':'application/json',...(opts.headers||{})}});
+    headers:{apikey:SYNC.key,Authorization:'Bearer '+SYNC.key,'x-rod-token':CRACHA,'Content-Type':'application/json',...(opts.headers||{})}});
+  if(r.status===401||r.status===403) CRACHA_EM=0;   /* confere a sessão na próxima */
   if(!r.ok) throw new Error('HTTP '+r.status+' · '+(await r.text()).slice(0,160));
   return r;
 }
 async function enviar(){
+  gravarFila(filaPermitida(lerFila()));
   const f=lerFila(); if(!f.length) return 0; const lote=[];
   for(const it of f){
     if(it.del){ lote.push({uid:it.uid,org:SYNC.org,store:it.store,dados:{},deletado:true,atualizado_em:new Date().toISOString()}); continue; }
@@ -1354,7 +1468,7 @@ async function baixar(){
       const local=all.find(x=>x.uid===ln.uid);
       if(ln.deletado){ if(local){ await _rawDel(ln.store,local.id); all.splice(all.indexOf(local),1); } total++; continue; }
       if(ln.store!=='usuarios'&&local&&(local._ts||0)>new Date(ln.atualizado_em).getTime()+1500) continue;
-      const rec={...(ln.dados||{}),uid:ln.uid};
+      const rec=linksNovos({...(ln.dados||{}),uid:ln.uid});
       if(local){ rec.id=local.id; await _rawPut(ln.store,rec); all[all.indexOf(local)]=rec; }
       else { delete rec.id; rec.id=await _rawAdd(ln.store,rec); all.push(rec); }
       total++;
@@ -1368,6 +1482,7 @@ async function sincronizar(silencioso){
   if(!conectado()){ if(!silencioso) alerta('cf-serr','Informe a URL e a chave do Supabase para ligar o sistema à nuvem.'); return; }
   if(OCUPADO) return; OCUPADO=true; pintarChip();
   try{
+    await conferirMudanca();
     const env=await enviar(), bai=await baixar();
     localStorage.setItem('rodsis_quando',new Date().toISOString()); localStorage.removeItem('rodsis_erro');
     await carregarTudo();
@@ -1383,6 +1498,7 @@ function pintarChip(){
   if(!conectado()){ c.className='chip off'; c.innerHTML='<i class="ti ti-cloud-off"></i>Sem nuvem'; }
   else if(OCUPADO){ c.className='chip busy'; c.innerHTML='<i class="ti ti-refresh"></i>Sincronizando'; }
   else if(!navigator.onLine){ c.className='chip pend'; c.innerHTML=`<i class="ti ti-wifi-off"></i>Offline${pend?' · '+pend:''}`; }
+  else if(USUARIO&&!CRACHA&&!LOGIN_ESPERA){ c.className='chip pend'; c.innerHTML=`<i class="ti ti-login-2"></i>Entre de novo${pend?' · '+pend:''}`; }
   else if(pend){ c.className='chip pend'; c.innerHTML=`<i class="ti ti-cloud-up"></i>${pend} p/ enviar`; }
   else { c.className='chip ok'; c.innerHTML='<i class="ti ti-cloud-check"></i>Sincronizado'; }
 }
@@ -1417,6 +1533,7 @@ const USR_INICIAL={uid:'usr_admin',login:'admin',nome:'Administrador',perfil:'g'
    Com a nuvem ligada, ele também sobe — é assim que o app de campo passa a ter login.
    Sem nuvem (demonstração), o admin é garantido mesmo que já exista outro usuário. */
 async function seedUsuario(){
+  if(conectado()) return;   /* com nuvem, quem confere a senha é o servidor */
   const us=vivos(await dbGetAll('usuarios'));
   if(us.length&&(conectado()||us.some(u=>(u.login||'').toLowerCase()==='admin'))) return;
   await dbSave('usuarios',{...USR_INICIAL,hash:hashSenha('1234',USR_INICIAL.salt)});
@@ -1438,16 +1555,33 @@ async function entrar(){
   if(!login||!senha){ alerta('lg-err','Informe o usuário e a senha.'); return; }
   const b=$('lg-btn'); b.disabled=true;
   try{
-    let us=vivos(await dbGetAll('usuarios')), u=us.find(x=>(x.login||'').toLowerCase()===login);
-    if((!u||u.hash!==hashSenha(senha,u.salt))&&conectado()&&navigator.onLine){ try{ await baixar(); us=vivos(await dbGetAll('usuarios')); u=us.find(x=>(x.login||'').toLowerCase()===login); }catch(e){} }
-    if(!u||u.hash!==hashSenha(senha,u.salt)){ alerta('lg-err','Usuário ou senha incorretos.'); $('lg-pass').value=''; return; }
-    if(u.ativo===false){ alerta('lg-err','Este usuário está desativado.'); return; }
-    if(u.perfil!=='g'){ alerta('lg-err','O sistema do escritório é só para o perfil <b>Gestor</b>. Use o app de campo.'); return; }
+    let u=null, naNuvem=false;
+    if(conectado()&&navigator.onLine){
+      try{
+        const r=await entrarNaNuvem(login,senha); naNuvem=true;
+        if(!r.ok){ alerta('lg-err', MOTIVO_LOGIN[r.motivo]||MOTIVO_LOGIN.senha); $('lg-pass').value=''; return; }
+        LOGIN_ESPERA=null;
+        u=await usuarioGuardar(r.usuario);
+      }catch(e){ console.warn('sem nuvem no login',e); }
+      /* primeira vez: traz os dados antes de abrir */
+      if(u&&!localStorage.getItem(PULL_KEY)){ try{ await baixar(); }catch(e){ console.warn('primeira carga',e); } }
+    }
+    if(!naNuvem){
+      /* sem internet: vale quem já entrou aqui */
+      u=(await dbGetAll('usuarios')).find(x=>!x.deletado&&(x.login||'').toLowerCase()===login);
+      if(!u||!u.hash||u.hash!==hashSenha(senha,u.salt)){
+        alerta('lg-err', u||!conectado() ? MOTIVO_LOGIN.senha : 'Sem internet, só entra quem já usou este computador. Conecte e tente de novo.');
+        $('lg-pass').value=''; return;
+      }
+      if(conectado()){ guardarCracha(''); LOGIN_ESPERA={login:u.login,senha}; }
+    }
+    if(u.ativo===false){ guardarCracha(''); LOGIN_ESPERA=null; alerta('lg-err', MOTIVO_LOGIN.desativado); return; }
+    if(u.perfil!=='g'){ guardarCracha(''); LOGIN_ESPERA=null; alerta('lg-err','O sistema do escritório é só para o perfil <b>Gestor</b>. Use o app de campo.'); return; }
     USUARIO=u; ID={nome:u.nome,login:u.login,perfil:u.perfil};
     localStorage.setItem('rodsis_sessao',u.login); iniciarApp();
   }catch(e){ alerta('lg-err','Erro ao entrar: '+esc(e.message||e)); } finally{ b.disabled=false; }
 }
-function sair(){ confirmar('Sair do sistema','Você voltará para a tela de login.',()=>{ localStorage.removeItem('rodsis_sessao'); location.reload(); },{sim:'Sair'}); }
+function sair(){ confirmar('Sair do sistema','Você voltará para a tela de login.',async()=>{ try{ if(navigator.onLine&&conectado()) await enviar(); }catch(e){} localStorage.removeItem('rodsis_sessao'); LOGIN_ESPERA=null; guardarCracha(''); location.reload(); },{sim:'Sair'}); }
 
 /* ======================================================================
    TELAS DO SISTEMA DO ESCRITÓRIO
@@ -1952,7 +2086,7 @@ function cfgRemoverDemo(){
 }
 function cfgLimpar(){
   confirmar('Limpar dados deste computador','Apaga a cópia local. Se a nuvem estiver ligada, tudo volta na próxima sincronização; <b>sem nuvem, os dados se perdem</b>.',async()=>{
-    for(const s of STORES) await dbClear(s); [CFG_KEY,FILA_KEY,PULL_KEY,PULL_UID_KEY,'rodsis_sessao'].forEach(k=>localStorage.removeItem(k)); location.reload(); });
+    for(const s of STORES) await dbClear(s); [CFG_KEY,FILA_KEY,PULL_KEY,PULL_UID_KEY,'rodsis_sessao'].forEach(k=>localStorage.removeItem(k)); guardarCracha(''); location.reload(); });
 }
 
 /* ------------------------------ ATUALIZAÇÃO ----------------------------- */
@@ -1979,10 +2113,12 @@ async function iniciarApp(){
   try{
     await initDB(); carregarCfg(); pintarChip();
     $('lg-ver').textContent=SYSTEM_VERSION;
-    if(conectado()&&navigator.onLine){ try{ await baixar(); }catch(e){ console.warn('sem nuvem no início',e); } }
+    try{ await migrarNuvemLocal(); }catch(e){ console.warn('mudança de nuvem',e); }
+    if(conectado()&&navigator.onLine&&CRACHA){ try{ await baixar(); }catch(e){ console.warn('sem nuvem no início',e); } }
     await seedUsuario(); await seedContrato();
     const login=localStorage.getItem('rodsis_sessao');
-    if(login){ const u=vivos(await dbGetAll('usuarios')).find(x=>(x.login||'').toLowerCase()===login.toLowerCase()); if(u&&u.ativo!==false&&u.perfil==='g'){ USUARIO=u; ID={nome:u.nome,login:u.login,perfil:u.perfil}; await iniciarApp(); return; } }
+    if(login&&conectado()&&navigator.onLine&&!CRACHA) alerta('lg-info','O sistema mudou para uma nuvem mais segura. Entre com seu usuário e senha uma vez. O que está neste computador foi mantido.',0);
+    else if(login){ const u=vivos(await dbGetAll('usuarios')).find(x=>(x.login||'').toLowerCase()===login.toLowerCase()); if(u&&u.ativo!==false&&u.perfil==='g'){ USUARIO=u; ID={nome:u.nome,login:u.login,perfil:u.perfil}; await iniciarApp(); return; } }
     if(!conectado()) alerta('lg-info','Modo demonstração. Entre com <b>admin</b> e senha <b>1234</b>.',0);
     setTimeout(()=>$('lg-user').focus(),100);
   }catch(err){ document.body.insertAdjacentHTML('afterbegin',`<div style="padding:20px;color:#B3261E">Não foi possível iniciar: ${esc(err.message||err)}</div>`); }
